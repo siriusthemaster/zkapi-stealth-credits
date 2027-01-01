@@ -583,7 +583,13 @@ impl Client {
                 epoch: 0,
                 rate_limit,
             };
-            self.save(&st)?;
+            if let Err(e) = self.save(&st) {
+                // Not persisted, nothing proved: the note stays open in memory too.
+                let n = st.notes.iter_mut().find(|n| n.commitment == commitment).expect("found above");
+                n.closed = false;
+                (n.next_slot, n.free_slots) = before;
+                return Err(e);
+            }
             (r, before)
         };
         let proved = self.witness(&r).and_then(|(w, root)| {

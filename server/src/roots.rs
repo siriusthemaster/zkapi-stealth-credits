@@ -30,8 +30,17 @@ pub struct Roots {
     vault: Vault,
     start_block: u64,
     inner: RwLock<Inner>,
-    /// Serialises refreshes; holds the start time of the last one.
-    refresh_gate: Mutex<Option<Instant>>,
+    /// Serialises refreshes; holds the start time and outcome of the last one.
+    refresh_gate: Mutex<Gate>,
+}
+
+#[derive(Default)]
+struct Gate {
+    /// Start time of the last refresh.
+    started: Option<Instant>,
+    /// Error of the last refresh, if it failed. A request that shares that refresh gets the
+    /// same error, never a verdict on its root.
+    failed: Option<String>,
 }
 
 impl Roots {
@@ -49,7 +58,7 @@ impl Roots {
             vault,
             start_block,
             inner: RwLock::new(Inner { scanned_to: None, dens }),
-            refresh_gate: Mutex::new(None),
+            refresh_gate: Mutex::new(Gate::default()),
         };
         r.refresh(None)?;
         Ok(r)
@@ -75,7 +84,8 @@ impl Roots {
 
     /// Reads new deposit events and extends the trees. With `since = Some(t)` it does nothing if
     /// a refresh started at or after `t` (so concurrent requests with an unknown root share one
-    /// chain read). Returns the number of new leaves.
+    /// chain read; if that shared refresh failed, its error is returned too, so a failed chain
+    /// read is never mistaken for an unknown root). Returns the number of new leaves.
     ///
     /// The new leaves are added to private copies of the trees first. The copies are checked
     /// against the vault's size and keccak root read at the same block as the logs (`head`), for
@@ -83,13 +93,23 @@ impl Roots {
     /// order, a size or root that differs) leaves the accepted roots and the scan position as they
     /// were, so the next refresh starts from the same block again.
     pub fn refresh(&self, since: Option<Instant>) -> Result<usize, Error> {
-        let mut gate = self.refresh_gate.lock().unwrap();
-        if let (Some(t), Some(last)) = (since, *gate) {
+        let mut gate = self.refresh_gate.lock().unwrap_or_else(|p| p.into_inner());
+        if let (Some(t), Some(last)) = (since, gate.started) {
             if last >= t {
-                return Ok(0);
+                return match &gate.failed {
+                    Some(e) => Err(Error::Chain(format!("shared refresh failed: {e}"))),
+                    None => Ok(0),
+                };
             }
         }
-        *gate = Some(Instant::now());
+        gate.started = Some(Instant::now());
+        let r = self.refresh_locked();
+        gate.failed = r.as_ref().err().map(|e| e.to_string());
+        r
+    }
+
+    /// One refresh; the caller holds the gate.
+    fn refresh_locked(&self) -> Result<usize, Error> {
         let (from, mut staged) = {
             let g = self.inner.read().unwrap();
             let from = g.scanned_to.map(|b| b + 1).unwrap_or(self.start_block);

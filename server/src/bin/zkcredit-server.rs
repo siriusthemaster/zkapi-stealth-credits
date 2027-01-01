@@ -42,7 +42,7 @@ fn main() {
     if let Some(l) = m.get("listen") {
         cfg.listen = l.clone();
     }
-    cfg.rate_limit = num("rate-limit", 4) as u32;
+    cfg.rate_limit = u32::try_from(num("rate-limit", 4)).unwrap_or_else(|_| usage());
     cfg.epoch_seconds = num("epoch-seconds", 3600);
     cfg.poll_ms = num("poll-ms", 1000);
     cfg.start_block = num("start-block", 0);

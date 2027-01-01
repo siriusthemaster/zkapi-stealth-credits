@@ -40,6 +40,12 @@ pub const MAX_HEAD: usize = 16 << 10;
 pub const MAX_BODY: usize = 1 << 20;
 /// Longest exit voucher validity the provider signs.
 pub const MAX_EXIT_DEADLINE: u64 = 7 * 24 * 3600;
+/// Shortest exit voucher validity the provider signs, counted from the later of the server clock
+/// and the latest block timestamp. The exit is burned before the voucher is returned, so a
+/// voucher that expires before it can be submitted would lose the refund for good.
+pub const MIN_EXIT_MARGIN: u64 = 600;
+/// Largest rate limit the proof can enforce (`rate_slot` is range checked in `RANGE_BITS` bits).
+pub const MAX_RATE_LIMIT: u32 = 1 << credit_stark::air::RANGE_BITS;
 
 /// Source of unix time in seconds. `Manual` lets tests move the epoch.
 #[derive(Clone)]
@@ -199,6 +205,9 @@ fn reason(code: u16) -> &'static str {
 impl Handle {
     /// Opens the store, rebuilds the trees from the chain and starts the workers.
     pub fn start(cfg: Config) -> Result<Handle, String> {
+        if cfg.rate_limit == 0 || cfg.rate_limit > MAX_RATE_LIMIT {
+            return Err(format!("rate limit {} outside 1..={MAX_RATE_LIMIT}", cfg.rate_limit));
+        }
         let rpc = Rpc::new(&cfg.rpc_url).map_err(|e| e.to_string())?;
         let vault = Vault::new(rpc, cfg.vault).map_err(|e| e.to_string())?;
         let domain = note::domain_element(vault.chain_id, &vault.address);
@@ -379,6 +388,10 @@ fn read_request(stream: &mut TcpStream) -> Result<(Request, Vec<u8>), String> {
     let mut chunk = [0u8; 8192];
     let head_end = loop {
         if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            // The limit holds for the header itself, also when one read crossed it.
+            if i + 4 > MAX_HEAD {
+                return Err("header too large".into());
+            }
             break i;
         }
         if buf.len() > MAX_HEAD {
@@ -563,6 +576,17 @@ impl Shared {
         Ok(())
     }
 
+    /// Timestamp of the latest block. A failed read is not a verdict on the exit.
+    fn chain_time(&self) -> Result<u64, Refusal> {
+        let b = self
+            .vault
+            .rpc
+            .call("eth_getBlockByNumber", json!(["latest", false]))
+            .map_err(|e| Reject::Unavailable(format!("chain read: {e}")))?;
+        credit_client::rpc::parse_u64(&b["timestamp"])
+            .map_err(|e| Reject::Unavailable(format!("chain read: {e}")).into())
+    }
+
     fn verify(&self, proof: &Proof, pi: &PublicInputs) -> Result<u32, Refusal> {
         let t = Instant::now();
         prover::verify(proof, pi).map_err(Reject::BadProof)?;
@@ -608,9 +632,15 @@ impl Shared {
             .and_then(|b| b.try_into().ok())
             .ok_or_else(|| malformed("bad recipient"))?;
         let deadline = r["deadline"].as_u64().ok_or_else(|| malformed("bad deadline"))?;
-        let now = self.clock.now();
-        if deadline <= now || deadline > now + MAX_EXIT_DEADLINE || recipient == [0u8; 20] {
-            return Err(malformed("deadline or recipient out of range"));
+        if recipient == [0u8; 20] {
+            return Err(malformed("recipient out of range"));
+        }
+        // The vault checks the deadline against the block timestamp; take the later clock.
+        let now = self.clock.now().max(self.chain_time()?);
+        if deadline < now + MIN_EXIT_MARGIN || deadline > now + MAX_EXIT_DEADLINE {
+            return Err(malformed(format!(
+                "deadline must be between {MIN_EXIT_MARGIN} s and {MAX_EXIT_DEADLINE} s from now"
+            )));
         }
         let den = self
             .roots
@@ -652,4 +682,45 @@ fn api_call(request: &str) -> Value {
         "bytes": request.len(),
         "sha256": hex::encode(Sha256::digest(request.as_bytes())),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Sends `raw` in one write and parses it on the server side.
+    fn parse(raw: Vec<u8>) -> Result<(Request, Vec<u8>), String> {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let t = std::thread::spawn(move || {
+            let mut s = TcpStream::connect(addr).unwrap();
+            let _ = s.write_all(&raw);
+            s
+        });
+        let (mut s, _) = l.accept().unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let r = read_request(&mut s);
+        drop(t.join().unwrap());
+        r
+    }
+
+    /// A GET whose header (terminator included) is exactly `n` bytes long.
+    fn head_of(n: usize) -> Vec<u8> {
+        let fixed = "GET /v1/params HTTP/1.1\r\nX-Pad: \r\n\r\n".len();
+        format!("GET /v1/params HTTP/1.1\r\nX-Pad: {}\r\n\r\n", "a".repeat(n - fixed)).into_bytes()
+    }
+
+    #[test]
+    fn header_limit_holds_when_one_read_crosses_it() {
+        assert_eq!(head_of(MAX_HEAD).len(), MAX_HEAD);
+        let (req, _) = parse(head_of(MAX_HEAD)).unwrap();
+        assert_eq!((req.method.as_str(), req.path.as_str()), ("GET", "/v1/params"));
+        // One byte over, delivered together with the terminator (and a body after it).
+        assert_eq!(parse(head_of(MAX_HEAD + 1)).err().unwrap(), "header too large");
+        let mut raw = head_of(MAX_HEAD + 100);
+        raw.extend_from_slice(&[b'x'; 4000]);
+        assert_eq!(parse(raw).err().unwrap(), "header too large");
+        // Far over without a terminator: refused too.
+        assert_eq!(parse(vec![b'a'; 3 * MAX_HEAD]).err().unwrap(), "header too large");
+    }
 }

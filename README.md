@@ -111,7 +111,8 @@ capacity plus a tag per use, and exit vouchers use an EIP-712 domain with chain 
   audience, that the epoch is the current one (server clock, `epoch = now / epoch_seconds`), that
   the envelope binds this request body, and that the root is a root the tree of that denomination
   had (rebuilt with Rescue nodes from `CreditDeposited` logs and checked against the vault's keccak
-  root; an unknown root triggers one chain read shared by concurrent requests). A refresh builds
+  root; an unknown root triggers one chain read shared by concurrent requests, and when that
+  shared read fails every request that waited on it gets `Unavailable`, never `UnknownRoot`). A refresh builds
   the new leaves into private copies of the trees, checks size and keccak root of every
   denomination with `eth_call`s pinned to the block the logs were read up to, and only then
   publishes the new roots; a failed chain read answers `Unavailable` (503), publishes nothing and
@@ -122,7 +123,9 @@ capacity plus a tag per use, and exit vouchers use an EIP-712 domain with chain 
   request body).
 * `POST /v1/exit`: exit proof plus `{recipient, deadline}` in the bound request body. The server
   counts the note's used credit slots, burns the rest in the same atomic, durable step and signs an
-  EIP-712 voucher. The digest is computed locally (the test checks it equals `exitDigest` of the
+  EIP-712 voucher. Before anything is burned the deadline must lie between 600 s and 7 days after
+  the later of the server clock and the latest block timestamp (the vault checks the deadline
+  against the block timestamp), so a voucher cannot expire before it can be submitted. The digest is computed locally (the test checks it equals `exitDigest` of the
   vault), so the RPC node cannot choose what the provider signs. The server refuses to start with
   a provider key whose address is not the vault's `provider()`, so it can never burn an exit for a
   voucher the vault would reject.
@@ -153,7 +156,12 @@ them as settled; after a failed write the store refuses settlement and every req
 
 Client exit: `prove_exit` marks the note `closed` in the encrypted local state before proving.
 A closed note is never reserved again and a reservation released later does not give a slot back;
-if the exit proof cannot be built, the note is reopened as it was.
+if the closed state cannot be saved, or the exit proof cannot be built, the note is reopened as it
+was (in memory and on disk).
+
+The server refuses to start with a rate limit outside `1..=65536` (the range the proof checks);
+the binary refuses a `--rate-limit` that does not fit a `u32`. Request heads longer than 16 KiB
+(terminator included) are refused, also when one read crosses the limit.
 
 Logs: one line per request with route, status, rejection code, denomination size and timings.
 No peer address or port, no header value, nullifier, root or request content. The client sends
@@ -323,8 +331,11 @@ valid spend twice) from 16 threads in 0.20 s, exactly 256 accepted and 256 rejec
 request (Rescue hashing of all 1,000 slot nullifiers, durable burn, signature) took 75 to 85 ms at
 the server.
 
-Tests: 20 new Rust tests in `server/` (14 integration tests, 6 store unit tests; 50 Rust tests in
-total, release and debug builds, all passing); 17 Foundry tests unchanged.
+Tests: 25 new Rust tests in `server/` (18 integration tests, 6 store unit tests, 1 HTTP parser
+unit test; 55 Rust tests in total, release and debug builds, all passing); 17 Foundry tests
+unchanged. The benchmark numbers above were measured before the second review round (exit
+deadline margin, shared refresh errors, rate limit and header checks); those changes are not on
+the spend path that was measured, the benchmark was not rerun.
 
 | test | checks |
 |---|---|
@@ -342,6 +353,11 @@ total, release and debug builds, all passing); 17 Foundry tests unchanged.
 | `failed_root_refresh_publishes_nothing_and_recovers` | RPC proxy fails the block-pinned vault views: a spend on a new root gets `Unavailable` twice, nothing consumed, the root is not accepted; once the node answers, the same spend is accepted |
 | `exit_is_not_reopened_by_an_outstanding_reservation` | reservation in flight, exit proved, reservation released: the note stays closed (also after reopening the client), a second exit is refused locally, the late spend is `CreditSlotUsed` after the exit |
 | `non_utf8_request_body_is_refused_before_sending` | a non-UTF-8 API body is refused by the client, nothing reaches the server |
+| `concurrent_requests_sharing_a_failed_refresh_all_get_unavailable` | 3 rounds of 8 requests on a new root released by a barrier while the vault views fail: every one `Unavailable`, none `UnknownRoot`, nothing consumed; all accepted once the node answers (fails when the shared failure is reported as `Ok`) |
+| `exit_deadline_too_close_is_refused_before_anything_is_burned` | deadlines 1 s ahead, just under the 600 s margin, beyond 7 days, and ahead of a lagging server clock but behind the block timestamp: all refused, no exit recorded, no slot burned; a deadline 1 h ahead is accepted and the voucher pays on chain |
+| `failed_save_of_the_exit_state_leaves_the_note_open` | state directory read only: `prove_exit` fails and the note keeps its 8 credits in memory; once writable the exit succeeds and a reopened client sees the note closed |
+| `rate_limit_outside_the_proof_range_is_refused_at_start` | rate limits 0, 65,537 and `u32::MAX` refused at start; 1 and 65,536 start |
+| `header_limit_holds_when_one_read_crosses_it` (unit) | a head of exactly 16 KiB is parsed; 16 KiB + 1 and 16 KiB + 100 sent in one write together with the terminator, and 48 KiB without a terminator, are refused |
 | store unit tests (6) | replay; store of another vault or chain refused; torn body with valid head cut off; corrupted length of the first record stops the open and leaves the file as it was; bad checksum of the last complete record stops the open; settlement sees only synced spends and nothing after a failed write |
 
 A mutation check (the server temporarily logging the peer address) made the linkage test fail as
@@ -407,7 +423,7 @@ intended; the change was reverted.
     and must be proved again.
   * If the answer to an exit is lost, the exit is spent at the provider (`ExitKeyUsed`) and the
     voucher is not stored for a retry; re-issuing vouchers is not implemented. Exit vouchers are
-    capped at 7 days.
+    valid for 600 s to 7 days; the margin assumes the voucher is submitted within 10 minutes.
   * The API call runs after the credit is claimed; a failed upstream call is not refunded.
   * The store keeps all credit nullifiers in memory and in one log file without compaction.
   * Chain reorganisations are not handled; the server trusts the RPC node for logs (checked

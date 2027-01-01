@@ -222,3 +222,170 @@ fn non_utf8_request_body_is_refused_before_sending() {
         let _ = std::fs::remove_dir_all(d);
     }
 }
+
+#[test]
+fn concurrent_requests_sharing_a_failed_refresh_all_get_unavailable() {
+    let a = Anvil::start();
+    let pk = provider_key();
+    let v = deploy_vault_for(&a, &pk.address, CREDITS);
+    let fail = Arc::new(AtomicBool::new(false));
+    let proxy = rpc_proxy(&a.url, fail.clone());
+    let ds = tmpdir("shared-refresh-s");
+    let mut cfg = Config::new(&proxy, v.address, "api.example/v1/chat", ds.clone());
+    cfg.epoch_seconds = EPOCH_SECONDS;
+    cfg.clock = Clock::Manual(Arc::new(std::sync::atomic::AtomicU64::new(t0())));
+    cfg.log = LogSink::Off;
+    cfg.threads = 16;
+    let h = Handle::start(cfg).unwrap();
+    let ep = Endpoint::new(&h.url()).unwrap();
+    let dc = tmpdir("shared-refresh-c");
+    let c = open(&v, "shared refresh fault", &dc);
+    c.deposit(&a.accounts()[0], 1).unwrap();
+    c.sync().unwrap();
+    let p = ep.params().unwrap();
+    let envs: Vec<_> = (0..4)
+        .map(|i| {
+            let body = format!("shared {i}");
+            let r = c.reserve(&p).unwrap();
+            (c.prove(&r, body.as_bytes()).unwrap(), body)
+        })
+        .collect();
+    fail.store(true, Ordering::SeqCst);
+    for round in 0..3 {
+        // Every envelope twice, released together: they share refreshes that fail.
+        let barrier = std::sync::Barrier::new(2 * envs.len());
+        let res: Vec<_> = std::thread::scope(|s| {
+            let hs: Vec<_> = envs
+                .iter()
+                .chain(envs.iter())
+                .map(|(e, b)| {
+                    let (ep, barrier) = (&ep, &barrier);
+                    s.spawn(move || {
+                        barrier.wait();
+                        spend(ep, e, b)
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for r in &res {
+            assert!(matches!(r, Err(Reject::Unavailable(_))), "round {round}: {r:?}");
+        }
+    }
+    assert_eq!(h.counts().0, 0, "nothing consumed");
+    fail.store(false, Ordering::SeqCst);
+    for (e, b) in &envs {
+        assert_eq!(spend(&ep, e, b), Ok(()));
+    }
+    h.shutdown();
+    for d in [dc, ds] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+fn exit_body(deadline: u64) -> String {
+    serde_json::json!({"recipient": format!("0x{}", hex::encode([0x66u8; 20])), "deadline": deadline}).to_string()
+}
+
+#[test]
+fn exit_deadline_too_close_is_refused_before_anything_is_burned() {
+    let a = Anvil::start();
+    let pk = provider_key();
+    let v = deploy_vault_for(&a, &pk.address, CREDITS);
+    let ds = tmpdir("deadline-s");
+    let srv = start_server(&a, &v, ds.clone(), Opts { key: Some(pk.secret.clone()), ..Default::default() });
+    let dc = tmpdir("deadline-c0");
+    let c = open(&v, "exit deadline", &dc);
+    c.deposit(&a.accounts()[0], 1).unwrap();
+    let rate_limit = srv.params().rate_limit;
+    let chain_now = || {
+        let b = a.rpc.call("eth_getBlockByNumber", serde_json::json!(["latest", false])).unwrap();
+        credit_client::rpc::parse_u64(&b["timestamp"]).unwrap()
+    };
+    let mut dirs = vec![dc, ds];
+    // Each attempt is proved by a fresh client on the same seed (an exit closes the note locally).
+    let mut attempt = |deadline: u64| {
+        let d = tmpdir("deadline-c");
+        let c = open(&v, "exit deadline", &d);
+        c.sync().unwrap();
+        let note = c.open_notes()[0].clone();
+        let body = exit_body(deadline);
+        let env = c.prove_exit(&note, rate_limit, body.as_bytes()).unwrap();
+        dirs.push(d);
+        srv.ep.exit(&env, body.as_bytes())
+    };
+    let refused = |r: Result<serde_json::Value, Reject>| {
+        assert!(matches!(r, Err(Reject::Unavailable(ref d)) if d.contains("deadline")), "{r:?}");
+    };
+    let now = t0().max(chain_now());
+    // One second ahead, and just under the margin: refused, nothing burned.
+    refused(attempt(now + 1));
+    refused(attempt(now + credit_server::server::MIN_EXIT_MARGIN - 10));
+    refused(attempt(now + credit_server::server::MAX_EXIT_DEADLINE + 1000));
+    // The server clock far behind the chain: the block timestamp still decides.
+    srv.set_time(t0() - 100_000);
+    refused(attempt(t0() - 100_000 + 3600));
+    srv.set_time(t0());
+    assert_eq!(srv.h().counts(), (0, 0, 0), "no exit recorded, no slot burned");
+    // A deadline with enough margin is accepted, and the voucher pays on chain.
+    let deadline = chain_now().max(t0()) + 3600;
+    let vo = credit_server::voucher::Voucher::from_json(&attempt(deadline).unwrap()).unwrap();
+    assert_eq!(vo.refund_credits, 8);
+    credit_client::chain::send_unlocked(&a.rpc, &a.accounts()[0], Some(&v.address), 0, &vo.exit_call()).unwrap();
+    assert_eq!(v.balance(&[0x66; 20]).unwrap(), 8 * PRICE);
+    for d in dirs {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+#[test]
+fn failed_save_of_the_exit_state_leaves_the_note_open() {
+    use std::os::unix::fs::PermissionsExt;
+    let a = Anvil::start();
+    let pk = provider_key();
+    let v = deploy_vault_for(&a, &pk.address, CREDITS);
+    let dc = tmpdir("exit-save-c");
+    let c = open(&v, "exit save fault", &dc);
+    c.deposit(&a.accounts()[0], 1).unwrap();
+    let note = c.open_notes()[0].clone();
+    let body = exit_body(t0() + 3600);
+    // The state directory cannot be written: the close cannot be persisted.
+    std::fs::set_permissions(&dc, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let res = c.prove_exit(&note, 4, body.as_bytes());
+    std::fs::set_permissions(&dc, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(res.is_err(), "save must fail in a read-only directory");
+    // Nothing was proved, the note is still open in memory and can be used and exited.
+    assert_eq!(c.balance().unused_credits, 8);
+    assert_eq!(c.open_notes(), vec![note.clone()]);
+    c.prove_exit(&note, 4, body.as_bytes()).unwrap();
+    assert_eq!(c.balance().unused_credits, 0);
+    // A reopened client sees the later, successful close.
+    drop(c);
+    let c = open(&v, "exit save fault", &dc);
+    assert_eq!(c.balance().unused_credits, 0);
+    let _ = std::fs::remove_dir_all(dc);
+}
+
+#[test]
+fn rate_limit_outside_the_proof_range_is_refused_at_start() {
+    let a = Anvil::start();
+    let pk = provider_key();
+    let v = deploy_vault_for(&a, &pk.address, CREDITS);
+    for (limit, ok) in [(0u32, false), (65_537, false), (u32::MAX, false), (1, true), (65_536, true)] {
+        let ds = tmpdir("ratelimit-s");
+        let mut cfg = Config::new(&a.url, v.address, "api.example/v1/chat", ds.clone());
+        cfg.rate_limit = limit;
+        cfg.log = LogSink::Off;
+        match Handle::start(cfg) {
+            Ok(h) => {
+                assert!(ok, "rate limit {limit} must be refused");
+                h.shutdown();
+            }
+            Err(e) => {
+                assert!(!ok, "rate limit {limit} must start: {e}");
+                assert!(e.contains("rate limit"), "{e}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(ds);
+    }
+}
