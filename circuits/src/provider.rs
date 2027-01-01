@@ -22,6 +22,8 @@ pub enum Reject {
     RateSlotUsed,
     ExitKeyUsed,
     BadProof(String),
+    /// Not a verdict on the proof: the provider could not be reached or failed internally.
+    Unavailable(String),
 }
 
 /// Digest of a request body, as two field elements.

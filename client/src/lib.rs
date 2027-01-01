@@ -6,6 +6,7 @@ pub mod abi;
 pub mod chain;
 pub mod client;
 pub mod error;
+pub mod http;
 pub mod rpc;
 pub mod state;
 pub mod treecache;

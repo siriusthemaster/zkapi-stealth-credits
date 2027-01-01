@@ -11,7 +11,8 @@ Related work: the private AI proxy and zkAPI work by Vitalik Buterin and others,
 
 Author: Sirius (@siriusthemaster). License: MIT.
 
-Status: parts 1 and 2 of 3 (credit vault contracts and proof circuit; agent client and CLI).
+Status: parts 1 to 3 of 3 (credit vault contracts and proof circuit; agent client and CLI;
+server verifier, end-to-end tests and benchmark).
 Research code, local only, not reviewed by a third party. Do not deploy it.
 
 ## Layout
@@ -26,9 +27,13 @@ Research code, local only, not reviewed by a third party. Do not deploy it.
 | `docs/PROOF-SYSTEM.md` | proof system, trusted setup (none), statement, trace, what is real |
 | `client/` | Rust crate `credit-client`: agent library, `zkcredit` CLI, `zkcredit-bench` |
 | `client/tests/` | anvil tests: restore after 2,000+ blocks, foreign seed, spends, rate limits |
+| `server/` | Rust crate `credit-server`: HTTP verifier, durable nullifier store, exit vouchers, settlement, `zkcredit-server`, `zkcredit-e2e-bench` |
+| `server/tests/` | anvil tests: two-agent end to end, linkage, tampering, concurrent replay and rate limit, epoch, audience, restart and SIGKILL |
+| `bench/e2e-results.txt` | output of the last `scripts/bench-e2e.sh` run |
 | `scripts/ef_clean_scan.py` | content scan, must pass before every commit |
 | `scripts/measure-gas-anvil.sh` | full transaction gas on a local anvil node |
 | `scripts/client-cli-anvil.sh` | CLI walk-through on a local anvil node |
+| `scripts/bench-e2e.sh` | end-to-end gas, latency and throughput benchmark on a local anvil node |
 
 ## How it works
 
@@ -96,6 +101,49 @@ capacity plus a tag per use, and exit vouchers use an EIP-712 domain with chain 
   (run it without arguments for the options). `prove` writes a JSON envelope (public inputs and
   proof); `verify` checks an envelope locally against trees rebuilt from the chain.
 
+## Server verifier (part 3)
+
+`server/` is what the provider runs: `credit_server::Handle::start(Config)` or the binary
+`zkcredit-server`. Plain HTTP/1.1 on std threads, one request per connection, three routes:
+
+* `GET /v1/params`: audience name, rate limit, current epoch, epoch length, chain id, vault.
+* `POST /v1/spend`: JSON `{envelope, request, pad}`. The server checks mode, domain, rate limit,
+  audience, that the epoch is the current one (server clock, `epoch = now / epoch_seconds`), that
+  the envelope binds this request body, and that the root is a root the tree of that denomination
+  had (rebuilt with Rescue nodes from `CreditDeposited` logs and checked against the vault's keccak
+  root; an unknown root triggers one chain read shared by concurrent requests). Used nullifiers are
+  rejected before the STARK is verified; after verification both nullifiers are claimed in one
+  critical section, written and synced, and only then the API call runs and the answer is sent.
+  A rejected request consumes nothing. The API itself is a stand-in (length and SHA-256 of the
+  request body).
+* `POST /v1/exit`: exit proof plus `{recipient, deadline}` in the bound request body. The server
+  counts the note's used credit slots, burns the rest in the same atomic, durable step and signs an
+  EIP-712 voucher. The digest is computed locally (the test checks it equals `exitDigest` of the
+  vault), so the RPC node cannot choose what the provider signs.
+
+Rate limit: a rate nullifier is a function of `(nk, audience, epoch, rate_slot)` with
+`rate_slot < rate_limit` enforced in the proof, so at most `rate_limit` requests per note and epoch
+can find a fresh rate nullifier. The check and insert of both nullifiers is a single critical
+section, so this holds across concurrent requests (tested with 32 identical and with 12 competing
+requests sent at once). Rate nullifiers of past epochs are dropped from memory.
+
+Store (`server/src/store.rs`): append-only `nullifiers.log`, records with length and a SHA-256
+check value, holding only nullifiers and epochs. Group commit: concurrent requests share one
+`write` plus `sync_data` (the installed Rust std source implements it with `F_FULLFSYNC` on
+macOS). On start the log is replayed; a torn last record is cut off, a bad record elsewhere stops
+the start, and an exclusive `flock` keeps a second server off the same store. Settlement
+(`Handle::settle`) publishes unsettled credit nullifiers with `recordSpends`, signed with the
+provider key, skips any already on chain and records them as settled.
+
+Logs: one line per request with route, status, rejection code, denomination size and timings.
+No peer address or port, no header value, nullifier, root or request content. The client sends
+only `Host`, `Content-Type`, `Content-Length` and `Connection: close`, on a fresh connection per
+request, and pads the JSON body with zeros to a multiple of 32,768 bytes so the body length does
+not follow the proof size.
+
+The provider key comes from `ZKCREDIT_PROVIDER_KEY` (hex) and is never printed or written. In
+tests and the benchmark it is a fresh random key per run.
+
 ## Run
 
 ```
@@ -105,6 +153,7 @@ cargo test --workspace --release && cargo test --workspace   # STARK, stealth, c
 ./scripts/measure-gas-anvil.sh                       # gas on local anvil
 ./scripts/client-cli-anvil.sh                        # CLI walk-through on local anvil
 ./target/release/zkcredit-bench 50 1000              # client proving time, proof size, memory
+./scripts/bench-e2e.sh 256 50                        # end-to-end gas, latency, throughput
 ```
 
 The client tests start their own anvil processes on free local ports (Foundry must be
@@ -205,6 +254,71 @@ Rust tests in total, release and debug builds; 17 Foundry tests unchanged.
 | `rate_limit_per_epoch` | limit 2 per epoch, third request `RateLimited` at no credit cost, next epoch works, a second client on the same seed walks past used slots then hits the limit |
 | `cross_provider_reuse_is_rejected` | envelope for provider A refused by provider B (`WrongAudience`), rewritten audience fails the proof, provider of another vault refuses it (`WrongDomain`) |
 
+## Measured numbers (part 3)
+
+`./scripts/bench-e2e.sh 256 50` on 1 Jan 2027, Apple M2 (8 cores), rustc 1.100.1, anvil and forge
+1.10.1, release build, local anvil chain 31337 only; full output in `bench/e2e-results.txt`. The
+machine was shared with other jobs (load average 57 to 80 on 8 cores during the run), so latencies
+are upper-side and throughput is lower-side; rerun on an idle machine before quoting them.
+
+Gas (receipt `gasUsed`, full transaction). Deposits are sent by the agent's one-time stealth
+address through `Client::deposit`; the exit is submitted with a voucher returned by the server:
+
+| operation | gasUsed |
+|---|---|
+| deposit 1,000 credits, leaves 0, 1, 2, 3 | 178,104 / 128,847 / 111,723 / 130,806 |
+| deposit 100 credits, leaf 0 of its tree | 160,999 |
+| exit (withdrawal), recipient is a new account | 95,524 |
+| exit (withdrawal), recipient already funded | 70,504 |
+| `recordSpends` with 1 nullifier | 61,346 |
+| `recordSpends` with 100 nullifiers | 2,350,352 (23,504 per nullifier) |
+
+Deposit gas differs by a few dozen between runs because the commitment and announcement bytes are
+random (zero bytes are cheaper calldata).
+
+Client proving (reserve, witness, STARK prove; one thread, 50 proofs): median 54.6 ms, p95
+67.5 ms, min 36.6 ms, max 73.4 ms. Proofs 32,249 to 35,137 bytes; padded HTTP body 98,304 bytes.
+Both agents proving on 8 threads: 75.1 proofs per second.
+
+Server, 256 valid spends per concurrency level over HTTP on localhost, each level against a fresh
+store (the same 256 envelopes every time), 8 server threads. Verify is the STARK verification
+only; claim is the atomic nullifier claim including the synced write; handler is the whole request
+on the server; client is the round trip seen by the agent.
+
+| client threads | req/s | client p50 / p95 ms | verify p50 / p95 ms | claim p50 / p95 ms | handler p50 / p95 ms |
+|---|---|---|---|---|---|
+| 1 | 210 | 4.96 / 6.74 | 0.71 / 0.80 | 3.18 / 3.55 | 4.55 / 5.02 |
+| 2 | 261 | 5.94 / 18.43 | 0.70 / 0.87 | 4.17 / 11.88 | 5.53 / 13.63 |
+| 4 | 566 | 5.98 / 17.56 | 0.70 / 0.81 | 4.18 / 11.02 | 5.52 / 12.32 |
+| 8 | 1,275 | 6.00 / 8.87 | 0.68 / 0.85 | 4.26 / 6.33 | 5.50 / 8.21 |
+| 16 | 1,106 | 13.04 / 24.68 | 0.67 / 0.84 | 5.16 / 12.07 | 6.39 / 14.32 |
+| 32 | 858 | 26.95 / 75.11 | 0.65 / 0.85 | 5.25 / 20.98 | 6.25 / 23.24 |
+
+The synced write dominates a request (about 3 ms of 4.5 ms at one client); group commit lets
+throughput grow with concurrency up to the 8 server threads. Replay storm: 512 requests (every
+valid spend twice) from 16 threads in 0.24 s, exactly 256 accepted and 256 rejected. An exit
+request (Rescue hashing of all 1,000 slot nullifiers, durable burn, signature) took 85 to 99 ms at
+the server.
+
+Tests: 9 new Rust tests in `server/` (39 Rust tests in total, release and debug builds, all
+passing; the 3 concurrency, restart and linkage test files also passed 5 repeated runs); 17
+Foundry tests unchanged.
+
+| test | checks |
+|---|---|
+| `two_agents_deposit_spend_settle_exit` | server starts before any deposit; two agents deposit by stealth payment, 6 interleaved requests over HTTP accepted; settlement publishes the 6 nullifiers (all `creditNullifierUsed`, vault pays exactly 6 credits); agent A exits, voucher refunds 5 of 8, local EIP-712 digest equals the vault's, exit paid to a fresh recipient; exit replay refused by server and vault; burned slot refused; B hits its rate limit, continues in the next epoch, settlement of 2 more |
+| `server_sees_no_deposit_link_and_no_stable_identifier` | all request heads, bodies, JSON fields, log lines and the store file searched for seed, meta-address, stealth address, funding account, one-time key, nk, s, commitment and credit key of both agents (hex and decimal): none found; no value repeats across two requests of one agent unless the other agent sends it too; only public fields are shared; exactly 4 headers; bodies padded; spend key all zero; log has no peer address or port and no request value |
+| `tampered_proofs_and_inputs` | 7 flipped proof positions, truncated proof, changed nullifiers, changed denomination, changed mode, non-canonical field element, other body, garbage JSON, unknown route: all refused, nothing consumed, the original is then accepted once |
+| `replay_under_concurrency` | 3 rounds of 32 identical requests released by a barrier: exactly 1 accepted each, the rest `CreditSlotUsed` |
+| `rate_limit_under_concurrency` | limit 2: 12 requests with distinct credit slots on rate slots 0 and 1 at once, exactly 2 accepted and 10 `RateSlotUsed`; rate slot 2 does not prove; next epoch again exactly 2 |
+| `expired_epoch` | proof of the previous epoch and of a future epoch refused (`WrongEpoch`); the client gives the slots back and succeeds with fresh parameters, one credit used |
+| `wrong_audience_vault_and_rate_limit` | other audience `WrongAudience`, rewritten audience `BadProof`, other rate limit `WrongRateLimit`, note of another vault `WrongDomain`, nothing consumed |
+| `nullifiers_survive_restart_and_torn_tail` | second server on the same store refused; after restart every earlier request is `CreditSlotUsed` and a used rate slot `RateSlotUsed`; a torn tail is cut off and replays stay refused; a corrupted middle record stops the start |
+| `nullifiers_survive_sigkill_of_server_process` | `zkcredit-server` process killed with SIGKILL after 3 accepted requests; the restarted process refuses all 3 and accepts a new one |
+
+A mutation check (the server temporarily logging the peer address) made the linkage test fail as
+intended; the change was reverted.
+
 ## What this does not cover
 
 * **No zero knowledge yet.** winterfell 0.13.1 has no hiding mode, so spend proofs may leak
@@ -249,7 +363,31 @@ Rust tests in total, release and debug builds; 17 Foundry tests unchanged.
     in `eth_call`s, so a third-party RPC node could link them. Restore against a node you run.
   * The client trusts the RPC node for log completeness beyond the keccak root and size checks,
     and the JSON-RPC client speaks plain HTTP only (meant for a local node).
-* **Server verifier, concurrent replay at the provider, restart safety, end-to-end benchmark**: part 3.
+* **Server (part 3) limits:**
+  * The linkage test covers what the server receives and keeps at the HTTP and application layer.
+    It does not make the proofs zero knowledge (see the first point), and it does not cover the
+    network layer: the peer IP address and port are visible to the server (not logged), and
+    request timing, the API request contents, the denomination, the root and the epoch are
+    visible by design. A root used by only one client (for example one proved right after its
+    own deposit) narrows the anonymity set; clients should prove against a root many notes share.
+  * Plain HTTP without TLS, one request per connection, no keep-alive; a fixed thread pool with a
+    10 s read timeout, so slow clients can tie up workers. No request authentication beyond the
+    proof, no DoS protection (each unknown root costs one chain read, each proof one verification).
+  * The rate limit is per note (the rate nullifier uses the note's `nk`): an agent holding several
+    notes of one denomination gets `rate_limit` requests per epoch for each of them.
+  * One epoch is accepted at a time: a request proved just before an epoch boundary is refused
+    and must be proved again.
+  * If the answer to an exit is lost, the exit is spent at the provider (`ExitKeyUsed`) and the
+    voucher is not stored for a retry; re-issuing vouchers is not implemented. Exit vouchers are
+    capped at 7 days.
+  * The API call runs after the credit is claimed; a failed upstream call is not refunded.
+  * The store keeps all credit nullifiers in memory and in one log file without compaction.
+  * Chain reorganisations are not handled; the server trusts the RPC node for logs (checked
+    against the vault's keccak root and size) and is meant to run next to its own node.
+  * Settlement is a manual call or a timer in the binary; batching policy and fee handling are not
+    tuned.
+  * Measured on a shared laptop under load; no measurements on server hardware or on a real
+    network.
 * **Root expiry, provider key rotation, fee handling, upgradeability**: not implemented.
 * **Review.** No external security review. Slither output was triaged in the task report.
 

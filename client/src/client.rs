@@ -72,6 +72,8 @@ pub struct DepositReceipt {
     pub leaf_index: u32,
     pub block: u64,
     pub stealth_address: [u8; 20],
+    /// `gasUsed` of the deposit transaction sent from the stealth address.
+    pub gas_used: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -346,6 +348,7 @@ impl Client {
         let raw = tx.sign(&signing).map_err(Error::Stealth)?;
         let receipt = chain::send_raw(&self.vault.rpc, &raw)?;
         let block = crate::rpc::parse_u64(&receipt["blockNumber"])?;
+        let gas_used = crate::rpc::parse_u64(&receipt["gasUsed"])?;
         let from = crate::rpc::addr(receipt["from"].as_str().unwrap_or(""))?;
         if from != pay.stealth_address {
             return Err(Error::Chain("deposit not sent by the stealth address".into()));
@@ -364,6 +367,7 @@ impl Client {
             leaf_index: rec.leaf_index,
             block,
             stealth_address: pay.stealth_address,
+            gas_used,
         })
     }
 
@@ -539,5 +543,43 @@ impl Client {
                 }
             }
         }
+    }
+
+    /// Commitments (hex) of the notes that still have unused credit, in state order.
+    pub fn open_notes(&self) -> Vec<String> {
+        let st = self.state.lock().unwrap();
+        st.notes.iter().filter(|n| n.unused() > 0).map(|n| n.commitment.clone()).collect()
+    }
+
+    /// Proves an exit (withdrawal of the unused credit) of the note with `commitment` for
+    /// `body`, which should name the recipient and deadline the provider signs. The note is
+    /// closed in the local state first, so no spend of it can start afterwards.
+    /// The exit reveals the note's credit key K: the provider can then link every earlier spend
+    /// of this note to each other and to this exit (not to the deposit).
+    pub fn prove_exit(&self, commitment: &str, rate_limit: u32, body: &[u8]) -> Result<Envelope, Error> {
+        let r = {
+            let mut st = self.state.lock().unwrap();
+            let n = st
+                .notes
+                .iter_mut()
+                .find(|n| n.commitment == commitment)
+                .ok_or_else(|| Error::State("unknown note".into()))?;
+            n.next_slot = n.credits;
+            n.free_slots.clear();
+            let r = Reservation {
+                commitment: n.commitment.clone(),
+                slot: 0,
+                rate_slot: 0,
+                audience: F::new(0),
+                epoch: 0,
+                rate_limit,
+            };
+            self.save(&st)?;
+            r
+        };
+        let (w, root) = self.witness(&r)?;
+        let pi = prover::exit_inputs(&w, root, self.domain, rate_limit, request_digest(body));
+        let proof = prover::prove(&w, &pi).map_err(Error::Proof)?;
+        Ok(Envelope::new(&pi, &proof))
     }
 }

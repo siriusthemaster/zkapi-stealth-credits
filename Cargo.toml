@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["circuits", "client"]
+members = ["circuits", "client", "server"]
 
 [profile.test]
 opt-level = 3

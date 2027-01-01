@@ -156,6 +156,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "credit-server"
+version = "0.1.0"
+dependencies = [
+ "credit-client",
+ "credit-stark",
+ "getrandom",
+ "hex",
+ "k256",
+ "libc",
+ "serde_json",
+ "sha2",
+ "winterfell",
+ "zeroize",
+]
+
+[[package]]
 name = "credit-stark"
 version = "0.1.0"
 dependencies = [
