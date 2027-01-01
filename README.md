@@ -11,8 +11,8 @@ Related work: the private AI proxy and zkAPI work by Vitalik Buterin and others,
 
 Author: Sirius (@siriusthemaster). License: MIT.
 
-Status: part 1 of 3 (credit vault contracts and proof circuit). Research code, local only, not
-reviewed by a third party. Do not deploy it.
+Status: parts 1 and 2 of 3 (credit vault contracts and proof circuit; agent client and CLI).
+Research code, local only, not reviewed by a third party. Do not deploy it.
 
 ## Layout
 
@@ -24,8 +24,11 @@ reviewed by a third party. Do not deploy it.
 | `circuits/` | Rust crate `credit-stark`: STARK AIR, prover and verifier (winterfell), Rescue tree, provider state, ERC-8441 scheme 3 |
 | `fixtures/` | ERC-8441 known answers (from erc8441-ts) and the Rust to Solidity parity fixture |
 | `docs/PROOF-SYSTEM.md` | proof system, trusted setup (none), statement, trace, what is real |
+| `client/` | Rust crate `credit-client`: agent library, `zkcredit` CLI, `zkcredit-bench` |
+| `client/tests/` | anvil tests: restore after 2,000+ blocks, foreign seed, spends, rate limits |
 | `scripts/ef_clean_scan.py` | content scan, must pass before every commit |
 | `scripts/measure-gas-anvil.sh` | full transaction gas on a local anvil node |
+| `scripts/client-cli-anvil.sh` | CLI walk-through on a local anvil node |
 
 ## How it works
 
@@ -55,14 +58,57 @@ reviewed by a third party. Do not deploy it.
 Domain separation: all STARK hashes carry `domain = keccak(label, chainId, vault) mod p` in the
 capacity plus a tag per use, and exit vouchers use an EIP-712 domain with chain id and vault.
 
+## Agent client (part 2)
+
+`client/` is what an AI agent runs. Library entry point `credit_client::Client`, CLI `zkcredit`.
+
+* **Seed.** One 128-byte ERC-8441 keygen seed (`zkcredit keygen`). It is the only secret the agent
+  must keep; the library and the CLI never write it (the CLI reads it from an environment
+  variable).
+* **Deposit.** `Client::deposit` draws fresh sender randomness, pays to a one-time stealth address
+  of the agent's own meta-address and derives the note from that address's one-time key. A funding
+  account sends the denomination plus gas to the stealth address; the stealth address then sends
+  `CreditVault.deposit` itself, as an EIP-1559 transaction signed with its one-time key. The note
+  is then picked up by the same scan code that a restore uses.
+* **Scan.** `Client::sync` reads `CreditDeposited` and `Announcement` logs of the vault in chunks of
+  1,000 blocks, appends every commitment to the local copy of its denomination tree, runs the
+  ERC-8441 check (view tag, then full stealth address) on every announcement, rebuilds matching
+  notes and keeps only those whose commitment equals the one derived from the one-time key. After
+  each sync the local trees must equal the vault's keccak roots and sizes, or sync fails.
+* **Witness.** The client keeps every level of each Rescue tree in memory, so a witness (path and
+  root) is a lookup; a new deposit costs one path update.
+* **Per-request proof.** `reserve` hands out one credit slot and one rate slot for
+  `(audience, epoch)` under a lock and writes the encrypted state before any proving starts, so
+  concurrent requests and crashes never reuse a slot. `prove` builds the STARK for the request
+  body; several threads can prove at once. `request` does reserve, prove and submit and handles the
+  answer: a used credit slot (spent before a restore) stays burned and the next one is tried, a
+  used rate slot moves to the next rate slot, `RateLimited` is returned when the epoch's slots are
+  gone, and any other rejection (expired epoch, wrong audience, unknown root) gives both slots back.
+* **Encrypted state.** `state.bin` is ChaCha20-Poly1305 with a key from HKDF-SHA256 over the seed,
+  bound to chain id and vault (also as associated data). The plaintext (one-time keys, slot
+  counters, cached public leaves) exists only in memory; writes go to a 0600 temporary file that
+  is synced and renamed. A foreign seed, another vault or a flipped byte gives `Decrypt`.
+* **Restore.** With an empty state directory, `open` plus `sync` rebuilds every note from the seed
+  and the chain. Slots settled on chain (`creditNullifierUsed`) are skipped, probing until 8
+  consecutive unsettled slots. Slots that were spent but not yet settled cannot be seen on chain;
+  the provider reports them as used and the client moves past them.
+* **CLI.** `zkcredit keygen | meta | deposit | sync | balance | prove | verify | deploy-local`
+  (run it without arguments for the options). `prove` writes a JSON envelope (public inputs and
+  proof); `verify` checks an envelope locally against trees rebuilt from the chain.
+
 ## Run
 
 ```
 python3 scripts/ef_clean_scan.py                     # content scan
-forge test                                           # unit tests and invariants
-cd circuits && cargo test --release && cargo test    # STARK, stealth, fixture parity (release and debug)
+forge build && forge test                            # unit tests and invariants
+cargo test --workspace --release && cargo test --workspace   # STARK, stealth, client (anvil), release and debug
 ./scripts/measure-gas-anvil.sh                       # gas on local anvil
+./scripts/client-cli-anvil.sh                        # CLI walk-through on local anvil
+./target/release/zkcredit-bench 50 1000              # client proving time, proof size, memory
 ```
+
+The client tests start their own anvil processes on free local ports (Foundry must be
+installed) and deploy the vault from `contracts/out` (they run `forge build` if it is missing).
 
 Everything runs locally and needs no external RPC. Keys in tests are disposable test keys.
 
@@ -106,6 +152,58 @@ recipient detection, 1 fixture parity) and 17 Foundry tests (15 unit, 2 invarian
 invariants each, 256 runs by 64 calls, 0 reverts).
 
 Not measured yet: proving memory, proving time on other machines, gas on any public network.
+(Proving memory was measured in part 2, below.)
+
+## Measured numbers (part 2)
+
+Measured on 1 Jan 2027 on the same Apple M2 (8 cores), rustc 1.100.1, anvil 1.10.1, release build.
+All numbers are local measurements. The machine was shared with other jobs during the runs
+(load average 22 to 48), so timings are upper-side and spread widely; rerun on an idle machine
+before quoting them.
+
+Client proving (`./target/release/zkcredit-bench 50 1000`: 50 proofs, tree of 1,000 leaves,
+prover single threaded):
+
+| metric | value |
+|---|---|
+| proving time per request | min 30.7 ms, median 41.1 ms, p95 70.4 ms, max 74.1 ms |
+| local verification | median 0.39 ms, p95 0.76 ms |
+| proof size | 32,385 to 34,945 bytes, median 33,984 (hex in the JSON envelope doubles it) |
+| peak heap allocated by one proof (counting allocator) | 4.3 MiB |
+| max RSS of one `zkcredit prove` process (`/usr/bin/time -l`, CLI walk-through) | 8.3 MB (peak footprint 5.6 MB); an earlier run 9.2 MB |
+| max RSS of the bench process (includes 8 parallel proofs) | 47.4 MiB |
+| 8 requests proved on 8 threads by one client | 109.5 ms wall (60.1 ms in the 20,000-leaf run) |
+| witness lookup (path and root from the cached tree) | about 0.001 ms |
+| tree build at restore | 81.0 ms for 1,000 leaves, 1,647 ms for 20,000 leaves |
+| append one leaf | 1.5 to 2.8 ms |
+| ERC-8441 scan of one announcement | 185 to 252 us |
+
+With 20,000 leaves (`zkcredit-bench 10 20000`) proving was min 33.0 ms, median 46.1 ms, p95
+59.7 ms: proving cost does not depend on the number of leaves (depth is fixed at 20).
+
+Restore on local anvil (`client/tests/restore.rs`): two agents deposit four times with 1,000, 700
+and 400 empty blocks in between; agent A spends 3 credits, the provider settles 2 of them on
+chain; A's state directory is deleted and A restores from the seed alone at head block 2,120, the
+first deposit being at block 3 (the test asserts at least 2,000 blocks in between). It finds exactly its 2 notes out of
+4 deposits, equal commitments, leaf indices and one-time keys, skips the 2 settled slots, and on
+the next request walks past 1 used credit slot and 3 used rate slots. The CLI walk-through does
+the same with the CLI at head block 2,105. Deposit transactions are sent from the stealth address
+(receipt `from` checked).
+
+Tests: 10 new Rust tests in `client/` (1 tree cache unit test, 2 restore tests, 7 spend tests), 30
+Rust tests in total, release and debug builds; 17 Foundry tests unchanged.
+
+| test | checks |
+|---|---|
+| `restore_from_seed_after_2000_blocks_and_foreign_seed` | restore, settled slot skip, used slot recovery, foreign seed finds 0 of 4 deposits and gets `Exhausted`, other agent restores only its own notes, state file does not open with a foreign seed, no plaintext seed, key, note secret, commitment or field name in `state.bin`, flipped byte detected |
+| `state_of_one_vault_is_not_accepted_for_another` | state bound to chain id and vault |
+| `proof_generation_and_local_verification` | STARK verify, JSON round trip, provider fed only from chain logs accepts, changed body and flipped proof byte rejected |
+| `exhaustion_of_credits` | 4 of 4 credits spent, then `Exhausted` with no state change; slot 4 does not prove |
+| `concurrent_requests_get_distinct_nullifiers` | 8 threads, 8 distinct credit and rate nullifiers, all accepted, then `Exhausted` |
+| `replay_is_rejected` | resubmitted envelope rejected (`CreditSlotUsed`), later epoch `WrongEpoch` |
+| `expired_epoch_is_rejected_and_the_credit_is_kept` | stale epoch rejected, slots given back, accepted in the new epoch, one credit used in total |
+| `rate_limit_per_epoch` | limit 2 per epoch, third request `RateLimited` at no credit cost, next epoch works, a second client on the same seed walks past used slots then hits the limit |
+| `cross_provider_reuse_is_rejected` | envelope for provider A refused by provider B (`WrongAudience`), rewritten audience fails the proof, provider of another vault refuses it (`WrongDomain`) |
 
 ## What this does not cover
 
@@ -127,7 +225,31 @@ Not measured yet: proving memory, proving time on other machines, gas on any pub
   pays credits to someone else's meta-address would learn the shared secret; that flow is not
   designed here.
 * **Network privacy.** IP addresses, timing and request contents are out of scope.
-* **Client library, encrypted state, seed restore on a live chain, CLI, proving memory**: part 2.
+* **Client (part 2) limits:**
+  * The funding account that pays the stealth address is visible on chain next to the deposit.
+    Funding privacy (who pays for credits) is not addressed.
+  * The client works with the ETH vault only; the test asset vault has no client path.
+  * Deposits from the CLI and the tests use anvil's unlocked development accounts as funders. No
+    wallet or hardware key integration.
+  * No reorg handling: sync trusts blocks up to head. On a real chain it should stay some blocks
+    behind head and handle removed logs.
+  * Restore cannot see spent but unsettled slots, and it loses per-epoch rate state; both are
+    recovered only through provider rejections, and each such rejection shows the provider a
+    nullifier it has seen before. A credit slot given back after a rejected request is reused
+    later, so the provider can link the rejected request to the later one.
+  * The settled-slot probe stops after 8 consecutive unsettled slots; a larger gap would make the
+    client retry old slots (the provider rejects them, no loss).
+  * The envelope reveals the denomination (credits), the tree root and the epoch. Notes of the same
+    denomination form the anonymity set; with few deposits it is small.
+  * Secrets in memory are cleared on a best-effort basis only (`zeroize` on buffers; the decrypted
+    state struct and the keys struct are not zeroized).
+  * The state file is encrypted with a key derived from the seed alone; there is no separate
+    passphrase, so anyone holding the seed can read it (the seed can restore everything anyway).
+  * The settled-slot probe at restore sends this client's own credit nullifiers to the RPC node
+    in `eth_call`s, so a third-party RPC node could link them. Restore against a node you run.
+  * The client trusts the RPC node for log completeness beyond the keccak root and size checks,
+    and the JSON-RPC client speaks plain HTTP only (meant for a local node).
+* **Server verifier, concurrent replay at the provider, restart safety, end-to-end benchmark**: part 3.
 * **Root expiry, provider key rotation, fee handling, upgradeability**: not implemented.
 * **Review.** No external security review. Slither output was triaged in the task report.
 

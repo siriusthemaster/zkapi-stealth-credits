@@ -9,7 +9,7 @@ use crate::note::{self, Digest2, F};
 use crate::prover;
 use crate::tree::CreditTree;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Reject {
     WrongMode,
     WrongDomain,

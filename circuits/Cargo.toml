@@ -17,11 +17,6 @@ ml-kem = { version = "0.2", features = ["deterministic"] }
 kem = "=0.3.0-pre.0"
 
 
-[profile.test]
-opt-level = 3
-
-[profile.dev]
-opt-level = 3
 
 [dev-dependencies]
 hex = "0.4"
