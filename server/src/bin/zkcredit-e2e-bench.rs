@@ -224,7 +224,7 @@ fn main() {
         "proof bytes: min {} max {}; padded HTTP body bytes: {}",
         sizes.iter().min().unwrap(),
         sizes.iter().max().unwrap(),
-        credit_client::http::request_body(&pool[0].0, pool[0].1.as_bytes()).len()
+        credit_client::http::request_body(&pool[0].0, pool[0].1.as_bytes()).unwrap().len()
     );
     // The rest of the pool, proved on 8 threads by both agents.
     let t = Instant::now();

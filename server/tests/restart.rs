@@ -65,9 +65,10 @@ fn nullifiers_survive_restart_and_torn_tail() {
     request(&c, &srv.ep, &p, "after torn tail").unwrap();
     srv.stop();
 
-    // A corrupted complete record that is not the last one stops the start.
+    // A corrupted complete record that is not the last one stops the start (44-byte header,
+    // then the first record: 9-byte head, payload).
     let mut bytes = std::fs::read(&log).unwrap();
-    bytes[10] ^= 0xff;
+    bytes[44 + 9 + 20] ^= 0xff;
     std::fs::write(&log, &bytes).unwrap();
     let cfg = Config::new(&a.url, v.address, "api.example/v1/chat", ds.clone());
     assert!(Handle::start(cfg).err().unwrap().contains("corrupt"));

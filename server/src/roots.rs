@@ -23,6 +23,9 @@ struct Inner {
     dens: Vec<DenTree>,
 }
 
+/// Private copy of one denomination's tree during a refresh: tree, leaves, roots it adds.
+type Staged = (TreeCache, Vec<[u8; 32]>, Vec<[u8; 32]>);
+
 pub struct Roots {
     vault: Vault,
     start_block: u64,
@@ -73,6 +76,12 @@ impl Roots {
     /// Reads new deposit events and extends the trees. With `since = Some(t)` it does nothing if
     /// a refresh started at or after `t` (so concurrent requests with an unknown root share one
     /// chain read). Returns the number of new leaves.
+    ///
+    /// The new leaves are added to private copies of the trees first. The copies are checked
+    /// against the vault's size and keccak root read at the same block as the logs (`head`), for
+    /// every denomination, and only then published. Any failure (RPC error, events out of
+    /// order, a size or root that differs) leaves the accepted roots and the scan position as they
+    /// were, so the next refresh starts from the same block again.
     pub fn refresh(&self, since: Option<Instant>) -> Result<usize, Error> {
         let mut gate = self.refresh_gate.lock().unwrap();
         if let (Some(t), Some(last)) = (since, *gate) {
@@ -81,39 +90,49 @@ impl Roots {
             }
         }
         *gate = Some(Instant::now());
-        let from = {
+        let (from, mut staged) = {
             let g = self.inner.read().unwrap();
-            g.scanned_to.map(|b| b + 1).unwrap_or(self.start_block)
+            let from = g.scanned_to.map(|b| b + 1).unwrap_or(self.start_block);
+            let staged: Vec<Staged> =
+                g.dens.iter().map(|d| (d.tree.clone(), d.packed.clone(), Vec::new())).collect();
+            (from, staged)
         };
         let head = self.vault.rpc.block_number()?;
         if from > head {
             return Ok(0);
         }
         let events = self.vault.deposits(from, head)?;
-        let mut g = self.inner.write().unwrap();
         let n = events.len();
         for ev in events {
-            let d = g
-                .dens
+            let (tree, packed, new_roots) = staged
                 .get_mut(ev.denomination as usize)
                 .ok_or_else(|| Error::Chain("unknown denomination".into()))?;
-            if ev.leaf_index as usize != d.packed.len() {
+            if ev.leaf_index as usize != packed.len() {
                 return Err(Error::Chain("deposit events out of order".into()));
             }
             let leaf = note::unpack(&ev.commitment).ok_or_else(|| Error::Chain("bad commitment".into()))?;
-            d.tree.push(leaf);
-            d.packed.push(ev.commitment);
-            d.roots.insert(note::pack(&d.tree.root()));
+            tree.push(leaf);
+            packed.push(ev.commitment);
+            new_roots.push(note::pack(&tree.root()));
         }
-        // The Rescue trees are built from the same leaves as the vault's keccak trees.
-        for (i, d) in g.dens.iter().enumerate() {
-            if d.packed.is_empty() {
-                continue;
+        // The Rescue trees must be built from exactly the vault's leaves at `head`.
+        for (i, (_, packed, _)) in staged.iter().enumerate() {
+            let size = self.vault.size_at(i as u8, head)? as usize;
+            if size != packed.len() {
+                return Err(Error::Chain(format!(
+                    "tree of denomination {i}: {} leaves from logs, vault size {size} at block {head}",
+                    packed.len()
+                )));
             }
-            let size = self.vault.size(i as u8)? as usize;
-            if size == d.packed.len() && self.vault.root(i as u8)? != chain::keccak_root(&d.packed) {
+            if !packed.is_empty() && self.vault.root_at(i as u8, head)? != chain::keccak_root(packed) {
                 return Err(Error::Chain(format!("tree of denomination {i} differs from the vault")));
             }
+        }
+        let mut g = self.inner.write().unwrap();
+        for (d, (tree, packed, new_roots)) in g.dens.iter_mut().zip(staged) {
+            d.tree = tree;
+            d.packed = packed;
+            d.roots.extend(new_roots);
         }
         g.scanned_to = Some(head);
         Ok(n)

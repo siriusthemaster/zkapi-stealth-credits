@@ -111,7 +111,11 @@ capacity plus a tag per use, and exit vouchers use an EIP-712 domain with chain 
   audience, that the epoch is the current one (server clock, `epoch = now / epoch_seconds`), that
   the envelope binds this request body, and that the root is a root the tree of that denomination
   had (rebuilt with Rescue nodes from `CreditDeposited` logs and checked against the vault's keccak
-  root; an unknown root triggers one chain read shared by concurrent requests). Used nullifiers are
+  root; an unknown root triggers one chain read shared by concurrent requests). A refresh builds
+  the new leaves into private copies of the trees, checks size and keccak root of every
+  denomination with `eth_call`s pinned to the block the logs were read up to, and only then
+  publishes the new roots; a failed chain read answers `Unavailable` (503), publishes nothing and
+  the next refresh starts from the same block. Used nullifiers are
   rejected before the STARK is verified; after verification both nullifiers are claimed in one
   critical section, written and synced, and only then the API call runs and the answer is sent.
   A rejected request consumes nothing. The API itself is a stand-in (length and SHA-256 of the
@@ -119,7 +123,12 @@ capacity plus a tag per use, and exit vouchers use an EIP-712 domain with chain 
 * `POST /v1/exit`: exit proof plus `{recipient, deadline}` in the bound request body. The server
   counts the note's used credit slots, burns the rest in the same atomic, durable step and signs an
   EIP-712 voucher. The digest is computed locally (the test checks it equals `exitDigest` of the
-  vault), so the RPC node cannot choose what the provider signs.
+  vault), so the RPC node cannot choose what the provider signs. The server refuses to start with
+  a provider key whose address is not the vault's `provider()`, so it can never burn an exit for a
+  voucher the vault would reject.
+
+The API request travels as a JSON string and must be valid UTF-8; the client refuses any other
+body before sending (changing it would break the digest bound in the proof).
 
 Rate limit: a rate nullifier is a function of `(nk, audience, epoch, rate_slot)` with
 `rate_slot < rate_limit` enforced in the proof, so at most `rate_limit` requests per note and epoch
@@ -127,13 +136,24 @@ can find a fresh rate nullifier. The check and insert of both nullifiers is a si
 section, so this holds across concurrent requests (tested with 32 identical and with 12 competing
 requests sent at once). Rate nullifiers of past epochs are dropped from memory.
 
-Store (`server/src/store.rs`): append-only `nullifiers.log`, records with length and a SHA-256
-check value, holding only nullifiers and epochs. Group commit: concurrent requests share one
-`write` plus `sync_data` (the installed Rust std source implements it with `F_FULLFSYNC` on
-macOS). On start the log is replayed; a torn last record is cut off, a bad record elsewhere stops
-the start, and an exclusive `flock` keeps a second server off the same store. Settlement
-(`Handle::settle`) publishes unsettled credit nullifiers with `recordSpends`, signed with the
-provider key, skips any already on chain and records them as settled.
+Store (`server/src/store.rs`): append-only `nullifiers.log` holding only nullifiers, epochs and
+the vault identity. A 44-byte header binds the file to one chain id and vault address; a store
+created for another vault or chain is refused at start, so its nullifiers can never be settled on
+the wrong vault. Each record has a 4-byte SHA-256 check over length and kind and an 8-byte SHA-256
+check over length, kind and payload. Group commit: concurrent requests share one `write` plus
+`sync_data` (the installed Rust std source implements it with `F_FULLFSYNC` on macOS). On start
+the log is replayed. Only an incomplete last record is cut off (a record head shorter than 9
+bytes, or a valid head whose body runs past the end of the file, that is a write that was never
+synced and never answered). A bad head check (for example a corrupted length), or a complete
+record with a bad check value, stops the start even when it is the last record: the log is never
+shortened silently, an operator has to look at it. An exclusive `flock` keeps a second server off
+the same store. Settlement (`Handle::settle`) publishes credit nullifiers with `recordSpends` only
+once their record is synced, signed with the provider key, skips any already on chain and records
+them as settled; after a failed write the store refuses settlement and every request.
+
+Client exit: `prove_exit` marks the note `closed` in the encrypted local state before proving.
+A closed note is never reserved again and a reservation released later does not give a slot back;
+if the exit proof cannot be built, the note is reopened as it was.
 
 Logs: one line per request with route, status, rejection code, denomination size and timings.
 No peer address or port, no header value, nullifier, root or request content. The client sends
@@ -258,27 +278,30 @@ Rust tests in total, release and debug builds; 17 Foundry tests unchanged.
 
 `./scripts/bench-e2e.sh 256 50` on 1 Jan 2027, Apple M2 (8 cores), rustc 1.100.1, anvil and forge
 1.10.1, release build, local anvil chain 31337 only; full output in `bench/e2e-results.txt`. The
-machine was shared with other jobs (load average 57 to 80 on 8 cores during the run), so latencies
-are upper-side and throughput is lower-side; rerun on an idle machine before quoting them.
+machine was shared with other jobs (load average 15 to 44 on 8 cores during the run), so latencies
+are upper-side and throughput is lower-side; rerun on an idle machine before quoting them. These
+numbers are from the run after the review fixes (store format with header and head checks,
+block-pinned root checks); the first run, under load average 57 to 80, had higher latencies (for
+example a verify median of 0.71 ms against 0.37 ms here).
 
 Gas (receipt `gasUsed`, full transaction). Deposits are sent by the agent's one-time stealth
 address through `Client::deposit`; the exit is submitted with a voucher returned by the server:
 
 | operation | gasUsed |
 |---|---|
-| deposit 1,000 credits, leaves 0, 1, 2, 3 | 178,104 / 128,847 / 111,723 / 130,806 |
-| deposit 100 credits, leaf 0 of its tree | 160,999 |
-| exit (withdrawal), recipient is a new account | 95,524 |
-| exit (withdrawal), recipient already funded | 70,504 |
-| `recordSpends` with 1 nullifier | 61,346 |
-| `recordSpends` with 100 nullifiers | 2,350,352 (23,504 per nullifier) |
+| deposit 1,000 credits, leaves 0, 1, 2, 3 | 178,152 / 128,787 / 111,723 / 130,782 |
+| deposit 100 credits, leaf 0 of its tree | 160,975 |
+| exit (withdrawal), recipient is a new account | 95,516 |
+| exit (withdrawal), recipient already funded | 70,524 |
+| `recordSpends` with 1 nullifier | 61,358 |
+| `recordSpends` with 100 nullifiers | 2,350,304 (23,503 per nullifier) |
 
 Deposit gas differs by a few dozen between runs because the commitment and announcement bytes are
 random (zero bytes are cheaper calldata).
 
-Client proving (reserve, witness, STARK prove; one thread, 50 proofs): median 54.6 ms, p95
-67.5 ms, min 36.6 ms, max 73.4 ms. Proofs 32,249 to 35,137 bytes; padded HTTP body 98,304 bytes.
-Both agents proving on 8 threads: 75.1 proofs per second.
+Client proving (reserve, witness, STARK prove; one thread, 50 proofs): median 38.6 ms, p95
+47.9 ms, min 33.7 ms, max 55.1 ms. Proofs 32,445 to 35,360 bytes; padded HTTP body 98,304 bytes.
+Both agents proving on 8 threads: 114.7 proofs per second.
 
 Server, 256 valid spends per concurrency level over HTTP on localhost, each level against a fresh
 store (the same 256 envelopes every time), 8 server threads. Verify is the STARK verification
@@ -287,22 +310,21 @@ on the server; client is the round trip seen by the agent.
 
 | client threads | req/s | client p50 / p95 ms | verify p50 / p95 ms | claim p50 / p95 ms | handler p50 / p95 ms |
 |---|---|---|---|---|---|
-| 1 | 210 | 4.96 / 6.74 | 0.71 / 0.80 | 3.18 / 3.55 | 4.55 / 5.02 |
-| 2 | 261 | 5.94 / 18.43 | 0.70 / 0.87 | 4.17 / 11.88 | 5.53 / 13.63 |
-| 4 | 566 | 5.98 / 17.56 | 0.70 / 0.81 | 4.18 / 11.02 | 5.52 / 12.32 |
-| 8 | 1,275 | 6.00 / 8.87 | 0.68 / 0.85 | 4.26 / 6.33 | 5.50 / 8.21 |
-| 16 | 1,106 | 13.04 / 24.68 | 0.67 / 0.84 | 5.16 / 12.07 | 6.39 / 14.32 |
-| 32 | 858 | 26.95 / 75.11 | 0.65 / 0.85 | 5.25 / 20.98 | 6.25 / 23.24 |
+| 1 | 285 | 3.97 / 4.27 | 0.37 / 0.39 | 2.90 / 3.15 | 3.68 / 3.93 |
+| 2 | 414 | 5.79 / 6.08 | 0.37 / 0.40 | 4.65 / 5.04 | 5.48 / 5.81 |
+| 4 | 777 | 5.95 / 6.17 | 0.37 / 0.59 | 4.63 / 5.02 | 5.56 / 5.80 |
+| 8 | 1,486 | 5.92 / 6.32 | 0.38 / 0.75 | 4.19 / 4.93 | 5.41 / 5.87 |
+| 16 | 1,244 | 12.63 / 16.04 | 0.38 / 0.65 | 5.26 / 8.21 | 6.26 / 8.97 |
+| 32 | 1,169 | 25.88 / 35.09 | 0.41 / 0.79 | 5.15 / 10.72 | 6.25 / 11.68 |
 
-The synced write dominates a request (about 3 ms of 4.5 ms at one client); group commit lets
+The synced write dominates a request (about 2.9 ms of 3.7 ms at one client); group commit lets
 throughput grow with concurrency up to the 8 server threads. Replay storm: 512 requests (every
-valid spend twice) from 16 threads in 0.24 s, exactly 256 accepted and 256 rejected. An exit
-request (Rescue hashing of all 1,000 slot nullifiers, durable burn, signature) took 85 to 99 ms at
+valid spend twice) from 16 threads in 0.20 s, exactly 256 accepted and 256 rejected. An exit
+request (Rescue hashing of all 1,000 slot nullifiers, durable burn, signature) took 75 to 85 ms at
 the server.
 
-Tests: 9 new Rust tests in `server/` (39 Rust tests in total, release and debug builds, all
-passing; the 3 concurrency, restart and linkage test files also passed 5 repeated runs); 17
-Foundry tests unchanged.
+Tests: 20 new Rust tests in `server/` (14 integration tests, 6 store unit tests; 50 Rust tests in
+total, release and debug builds, all passing); 17 Foundry tests unchanged.
 
 | test | checks |
 |---|---|
@@ -315,6 +337,12 @@ Foundry tests unchanged.
 | `wrong_audience_vault_and_rate_limit` | other audience `WrongAudience`, rewritten audience `BadProof`, other rate limit `WrongRateLimit`, note of another vault `WrongDomain`, nothing consumed |
 | `nullifiers_survive_restart_and_torn_tail` | second server on the same store refused; after restart every earlier request is `CreditSlotUsed` and a used rate slot `RateSlotUsed`; a torn tail is cut off and replays stay refused; a corrupted middle record stops the start |
 | `nullifiers_survive_sigkill_of_server_process` | `zkcredit-server` process killed with SIGKILL after 3 accepted requests; the restarted process refuses all 3 and accepts a new one |
+| `provider_key_that_the_vault_does_not_accept_is_refused_at_start` | a valid key that is not the vault's `provider()` stops the start; the right key starts |
+| `store_of_another_vault_is_refused` | a store with an unsettled spend of vault 1 is refused for vault 2 (same provider, same chain); vault 1 still opens it |
+| `failed_root_refresh_publishes_nothing_and_recovers` | RPC proxy fails the block-pinned vault views: a spend on a new root gets `Unavailable` twice, nothing consumed, the root is not accepted; once the node answers, the same spend is accepted |
+| `exit_is_not_reopened_by_an_outstanding_reservation` | reservation in flight, exit proved, reservation released: the note stays closed (also after reopening the client), a second exit is refused locally, the late spend is `CreditSlotUsed` after the exit |
+| `non_utf8_request_body_is_refused_before_sending` | a non-UTF-8 API body is refused by the client, nothing reaches the server |
+| store unit tests (6) | replay; store of another vault or chain refused; torn body with valid head cut off; corrupted length of the first record stops the open and leaves the file as it was; bad checksum of the last complete record stops the open; settlement sees only synced spends and nothing after a failed write |
 
 A mutation check (the server temporarily logging the peer address) made the linkage test fail as
 intended; the change was reverted.

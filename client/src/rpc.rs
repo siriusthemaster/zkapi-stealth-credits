@@ -84,6 +84,15 @@ impl Rpc {
         )?;
         unhex(r.as_str().unwrap_or(""))
     }
+
+    /// `eth_call` against the state at block `block`.
+    pub fn eth_call_at(&self, to: &[u8; 20], data: &[u8], block: u64) -> Result<Vec<u8>, Error> {
+        let r = self.call(
+            "eth_call",
+            json!([{"to": hx(to), "data": hx(data)}, format!("0x{block:x}")]),
+        )?;
+        unhex(r.as_str().unwrap_or(""))
+    }
 }
 
 fn dechunk(mut b: &[u8]) -> Result<Vec<u8>, Error> {

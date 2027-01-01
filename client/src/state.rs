@@ -39,10 +39,16 @@ pub struct NoteRecord {
     pub next_slot: u32,
     /// Slots handed out earlier and given back (their proof was not accepted).
     pub free_slots: Vec<u32>,
+    /// Set once an exit of this note was proved: no slot of it is handed out or given back again.
+    #[serde(default)]
+    pub closed: bool,
 }
 
 impl NoteRecord {
     pub fn unused(&self) -> u32 {
+        if self.closed {
+            return 0;
+        }
         self.credits - self.next_slot + self.free_slots.len() as u32
     }
 }

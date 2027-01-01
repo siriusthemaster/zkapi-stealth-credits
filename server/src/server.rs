@@ -206,10 +206,19 @@ impl Handle {
             return Err("vault domain element differs from the local computation".into());
         }
         let key = match &cfg.provider_key {
-            Some(k) => Some(SigningKey::from_slice(&k[..]).map_err(|e| e.to_string())?),
+            Some(k) => {
+                let key = SigningKey::from_slice(&k[..]).map_err(|e| e.to_string())?;
+                // A key the vault does not accept would burn exits for vouchers that never pay.
+                let provider = vault.provider().map_err(|e| e.to_string())?;
+                if voucher::address_of(&key) != provider {
+                    return Err("provider key does not match the vault's provider address".into());
+                }
+                Some(key)
+            }
             None => None,
         };
-        let (store, replay) = Store::open(&cfg.store_dir).map_err(|e| e.to_string())?;
+        let (store, replay) =
+            Store::open(&cfg.store_dir, vault.chain_id, &vault.address).map_err(|e| e.to_string())?;
         let roots = Roots::new(vault.clone(), domain, cfg.start_block).map_err(|e| e.to_string())?;
         let listener = TcpListener::bind(&cfg.listen).map_err(|e| e.to_string())?;
         let addr = listener.local_addr().map_err(|e| e.to_string())?;
@@ -247,7 +256,9 @@ impl Handle {
             let every = Duration::from_millis(cfg.poll_ms);
             workers.push(std::thread::spawn(move || {
                 while !s.stop.load(Ordering::SeqCst) {
-                    let _ = s.roots.refresh(None);
+                    if s.roots.refresh(None).is_err() {
+                        s.log_line("refresh failed");
+                    }
                     std::thread::sleep(every);
                 }
             }));
@@ -289,8 +300,9 @@ impl Handle {
         self.shared.roots.refresh(None)
     }
 
+    /// Durable spends not yet settled (empty after a store failure).
     pub fn unsettled(&self) -> Vec<[u8; 32]> {
-        self.shared.store.unsettled(usize::MAX)
+        self.shared.store.unsettled(usize::MAX).unwrap_or_default()
     }
 
     /// Publishes up to `max` unsettled credit nullifiers with `recordSpends` (signed by the
@@ -298,16 +310,18 @@ impl Handle {
     pub fn settle(&self, max: usize) -> Result<(usize, u64), String> {
         let s = &self.shared;
         let key = s.key.as_ref().ok_or("no provider key")?;
-        let mut batch = s.store.unsettled(max);
+        let mut batch = s.store.unsettled(max).map_err(|e| format!("{e:?}"))?;
         // After a crash between the transaction and its settled record, skip what is on chain.
         let mut done = Vec::new();
-        batch.retain(|n| {
-            let on_chain = s.vault.credit_nullifier_used(n).unwrap_or(false);
-            if on_chain {
-                done.push(*n);
+        let mut rest = Vec::with_capacity(batch.len());
+        for n in batch {
+            if s.vault.credit_nullifier_used(&n).map_err(|e| e.to_string())? {
+                done.push(n);
+            } else {
+                rest.push(n);
             }
-            !on_chain
-        });
+        }
+        batch = rest;
         if !done.is_empty() {
             s.store.mark_settled(&done).map_err(|e| format!("{e:?}"))?;
         }
@@ -538,7 +552,10 @@ impl Shared {
         let root = note::pack(&pi.root);
         if !self.roots.known(pi.credits, &root) {
             // A deposit newer than our last scan: read the chain once, then decide.
-            let _ = self.roots.refresh(Some(arrived));
+            // A failed read is not a verdict on the root: answer Unavailable, consume nothing.
+            self.roots
+                .refresh(Some(arrived))
+                .map_err(|e| Reject::Unavailable(format!("chain read: {e}")))?;
             if !self.roots.known(pi.credits, &root) {
                 return Err(Reject::UnknownRoot.into());
             }

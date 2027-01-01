@@ -1,40 +1,40 @@
-date: 2027-01-01 06:25 UTC
+date: 2027-01-01 06:37 UTC
 machine: Apple M2, 8 cpus, Darwin 23.5.0
 toolchain: rustc 1.100.1 (20ddd0171 2026-11-25), anvil Version: 1.10.1, forge Version: 1.10.1
-load average before run: 61.43 80.12 68.52
+load average before run: 16.19 28.15 44.13
 command: ./target/release/zkcredit-e2e-bench 256 50
 
 setup: local anvil chain 31337, ETH vault, denominations [100, 1000, 10000], price 1000000000000 wei per credit
 setup: pool 256 envelopes, 50 proving samples, server threads 8
 
 == gas (receipt gasUsed, full transaction, local anvil) ==
-gas deposit 1000 credits, leaf 0 (agent A): 178104
-gas deposit 1000 credits, leaf 1 (agent B): 128847
+gas deposit 1000 credits, leaf 0 (agent A): 178152
+gas deposit 1000 credits, leaf 1 (agent B): 128787
 gas deposit 1000 credits, leaf 2 (agent A): 111723
-gas deposit 1000 credits, leaf 3 (agent B): 130806
-gas deposit 100 credits, leaf 0 (agent B): 160999
+gas deposit 1000 credits, leaf 3 (agent B): 130782
+gas deposit 100 credits, leaf 0 (agent B): 160975
 
 == client proving (reserve + witness + STARK prove, one thread) ==
-proving ms: n=50 median 54.6 p95 67.5 min 36.6 max 73.4
-proof bytes: min 32249 max 35137; padded HTTP body bytes: 98304
-parallel proving: 208 proofs on 8 threads in 2.77 s (75.1 proofs/s)
+proving ms: n=50 median 38.6 p95 47.9 min 33.7 max 55.1
+proof bytes: min 32445 max 35360; padded HTTP body bytes: 98304
+parallel proving: 208 proofs on 8 threads in 1.81 s (114.7 proofs/s)
 
 == server over HTTP, 256 valid spends per level, fresh store per level ==
 | concurrency | accepted | wall s | req/s | client ms p50 | client ms p95 | verify ms p50 | verify ms p95 | claim ms p50 | claim ms p95 | handler ms p50 | handler ms p95 |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| 1 | 256 | 1.22 | 210 | 4.96 | 6.74 | 0.71 | 0.80 | 3.18 | 3.55 | 4.55 | 5.02 |
-| 2 | 256 | 0.98 | 261 | 5.94 | 18.43 | 0.70 | 0.87 | 4.17 | 11.88 | 5.53 | 13.63 |
-| 4 | 256 | 0.45 | 566 | 5.98 | 17.56 | 0.70 | 0.81 | 4.18 | 11.02 | 5.52 | 12.32 |
-| 8 | 256 | 0.20 | 1275 | 6.00 | 8.87 | 0.68 | 0.85 | 4.26 | 6.33 | 5.50 | 8.21 |
-| 16 | 256 | 0.23 | 1106 | 13.04 | 24.68 | 0.67 | 0.84 | 5.16 | 12.07 | 6.39 | 14.32 |
-| 32 | 256 | 0.30 | 858 | 26.95 | 75.11 | 0.65 | 0.85 | 5.25 | 20.98 | 6.25 | 23.24 |
+| 1 | 256 | 0.90 | 285 | 3.97 | 4.27 | 0.37 | 0.39 | 2.90 | 3.15 | 3.68 | 3.93 |
+| 2 | 256 | 0.62 | 414 | 5.79 | 6.08 | 0.37 | 0.40 | 4.65 | 5.04 | 5.48 | 5.81 |
+| 4 | 256 | 0.33 | 777 | 5.95 | 6.17 | 0.37 | 0.59 | 4.63 | 5.02 | 5.56 | 5.80 |
+| 8 | 256 | 0.17 | 1486 | 5.92 | 6.32 | 0.38 | 0.75 | 4.19 | 4.93 | 5.41 | 5.87 |
+| 16 | 256 | 0.21 | 1244 | 12.63 | 16.04 | 0.38 | 0.65 | 5.26 | 8.21 | 6.26 | 8.97 |
+| 32 | 256 | 0.22 | 1169 | 25.88 | 35.09 | 0.41 | 0.79 | 5.15 | 10.72 | 6.25 | 11.68 |
 
-replay storm: 512 requests (each valid spend twice), 16 threads, 0.24 s: accepted 256, rejected 256
+replay storm: 512 requests (each valid spend twice), 16 threads, 0.20 s: accepted 256, rejected 256
 
 == settlement and exit gas (receipt gasUsed) ==
-gas recordSpends with 1 nullifier: 61346
-gas recordSpends with 100 nullifiers: 2350352 (23504 per nullifier)
-gas exit (agent A, recipient is a new account): 95524 (refund 846 of 1000 credits; exit proof 63.4 ms, server exit request 98.9 ms)
-gas exit (agent B, recipient already funded): 70504 (refund 898 of 1000 credits; exit proof 57.2 ms, server exit request 84.8 ms)
+gas recordSpends with 1 nullifier: 61358
+gas recordSpends with 100 nullifiers: 2350304 (23503 per nullifier)
+gas exit (agent A, recipient is a new account): 95516 (refund 846 of 1000 credits; exit proof 41.4 ms, server exit request 84.8 ms)
+gas exit (agent B, recipient already funded): 70524 (refund 898 of 1000 credits; exit proof 48.7 ms, server exit request 75.4 ms)
 
-load average after run: 57.48 78.65 68.13
+load average after run: 15.22 27.75 43.90

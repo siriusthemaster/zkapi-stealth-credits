@@ -244,6 +244,7 @@ impl Client {
                 stealth_key: hex::encode(&sk[..]),
                 next_slot: 0,
                 free_slots: Vec::new(),
+                closed: false,
             });
             new_notes.push(st.notes.len() - 1);
             rep.notes_found += 1;
@@ -440,7 +441,8 @@ impl Client {
         let mut st = self.state.lock().unwrap();
         if credit_slot {
             if let Some(n) = st.notes.iter_mut().find(|n| n.commitment == r.commitment) {
-                if !n.free_slots.contains(&r.slot) && r.slot < n.next_slot {
+                // A closed note (exit proved) never gets a slot back.
+                if !n.closed && !n.free_slots.contains(&r.slot) && r.slot < n.next_slot {
                     n.free_slots.push(r.slot);
                 }
             }
@@ -553,17 +555,24 @@ impl Client {
 
     /// Proves an exit (withdrawal of the unused credit) of the note with `commitment` for
     /// `body`, which should name the recipient and deadline the provider signs. The note is
-    /// closed in the local state first, so no spend of it can start afterwards.
+    /// closed in the persisted local state first (`closed`), so no spend of it can start
+    /// afterwards and an outstanding reservation released later cannot reopen it. If the witness
+    /// or the proof cannot be built, nothing was sent and the note is reopened as it was.
     /// The exit reveals the note's credit key K: the provider can then link every earlier spend
     /// of this note to each other and to this exit (not to the deposit).
     pub fn prove_exit(&self, commitment: &str, rate_limit: u32, body: &[u8]) -> Result<Envelope, Error> {
-        let r = {
+        let (r, before) = {
             let mut st = self.state.lock().unwrap();
             let n = st
                 .notes
                 .iter_mut()
                 .find(|n| n.commitment == commitment)
                 .ok_or_else(|| Error::State("unknown note".into()))?;
+            if n.closed {
+                return Err(Error::State("note already closed by an exit".into()));
+            }
+            let before = (n.next_slot, n.free_slots.clone());
+            n.closed = true;
             n.next_slot = n.credits;
             n.free_slots.clear();
             let r = Reservation {
@@ -575,11 +584,21 @@ impl Client {
                 rate_limit,
             };
             self.save(&st)?;
-            r
+            (r, before)
         };
-        let (w, root) = self.witness(&r)?;
-        let pi = prover::exit_inputs(&w, root, self.domain, rate_limit, request_digest(body));
-        let proof = prover::prove(&w, &pi).map_err(Error::Proof)?;
-        Ok(Envelope::new(&pi, &proof))
+        let proved = self.witness(&r).and_then(|(w, root)| {
+            let pi = prover::exit_inputs(&w, root, self.domain, rate_limit, request_digest(body));
+            let proof = prover::prove(&w, &pi).map_err(Error::Proof)?;
+            Ok(Envelope::new(&pi, &proof))
+        });
+        if proved.is_err() {
+            let mut st = self.state.lock().unwrap();
+            if let Some(n) = st.notes.iter_mut().find(|n| n.commitment == commitment) {
+                n.closed = false;
+                (n.next_slot, n.free_slots) = before;
+            }
+            self.save(&st)?;
+        }
+        proved
     }
 }

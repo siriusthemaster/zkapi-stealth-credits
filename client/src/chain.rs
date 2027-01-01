@@ -57,6 +57,28 @@ impl Vault {
         abi::read_word(&r, 0).ok_or_else(|| Error::Chain("short return data".into()))
     }
 
+    fn view_at(&self, data: Vec<u8>, block: u64) -> Result<[u8; 32], Error> {
+        let r = self.rpc.eth_call_at(&self.address, &data, block)?;
+        abi::read_word(&r, 0).ok_or_else(|| Error::Chain("short return data".into()))
+    }
+
+    /// The vault's immutable provider address (signer of exit vouchers and of `recordSpends`).
+    pub fn provider(&self) -> Result<[u8; 20], Error> {
+        let w = self.view(abi::call0("provider()"))?;
+        Ok(w[12..].try_into().unwrap())
+    }
+
+    /// Tree size of `denomination` at block `block`.
+    pub fn size_at(&self, denomination: u8, block: u64) -> Result<u32, Error> {
+        let w = self.view_at(abi::call1("size(uint8)", abi::word_u64(denomination as u64)), block)?;
+        Ok(abi::word_to_u64(&w).unwrap_or(0) as u32)
+    }
+
+    /// Keccak root of `denomination` at block `block`.
+    pub fn root_at(&self, denomination: u8, block: u64) -> Result<[u8; 32], Error> {
+        self.view_at(abi::call1("root(uint8)", abi::word_u64(denomination as u64)), block)
+    }
+
     pub fn domain_element(&self) -> Result<u128, Error> {
         let w = self.view(abi::call0("domainElement()"))?;
         Ok(u128::from_be_bytes(w[16..].try_into().unwrap()))

@@ -56,17 +56,21 @@ pub fn reject_from_code(code: &str, detail: &str) -> Reject {
     }
 }
 
-/// Builds the padded JSON body of a spend or exit request.
-pub fn request_body(env: &Envelope, request: &[u8]) -> Vec<u8> {
+/// Builds the padded JSON body of a spend or exit request. The API request travels as a JSON
+/// string, so it must be valid UTF-8; anything else is refused here instead of being changed
+/// (a changed body would no longer match the digest bound in the proof).
+pub fn request_body(env: &Envelope, request: &[u8]) -> Result<Vec<u8>, Error> {
+    let text = std::str::from_utf8(request)
+        .map_err(|_| Error::State("API request body is not valid UTF-8".into()))?;
     let mut v = json!({
         "envelope": env,
-        "request": String::from_utf8_lossy(request),
+        "request": text,
         "pad": "",
     });
     let base = serde_json::to_vec(&v).expect("serializes").len();
     let target = base.div_ceil(PAD_BUCKET) * PAD_BUCKET;
     v["pad"] = Value::String("0".repeat(target - base));
-    serde_json::to_vec(&v).expect("serializes")
+    Ok(serde_json::to_vec(&v).expect("serializes"))
 }
 
 /// A provider endpoint `http://host:port`.
@@ -152,8 +156,9 @@ impl Endpoint {
     }
 
     fn post(&self, path: &str, env: &Envelope, request: &[u8]) -> Result<Value, Reject> {
+        let body = request_body(env, request).map_err(|e| Reject::Unavailable(e.to_string()))?;
         let a = self
-            .exchange(path, Some(&request_body(env, request)))
+            .exchange(path, Some(&body))
             .map_err(|e| Reject::Unavailable(e.to_string()))?;
         if a.status == 200 {
             return Ok(a.body);
