@@ -1,0 +1,5 @@
+circuits/target/
+contracts/out/
+contracts/cache/
+broadcast/
+.env
